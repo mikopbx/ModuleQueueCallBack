@@ -28,7 +28,11 @@ require_once 'Globals.php';
 $agi    = new AGI();
 $number = $agi->request['agi_callerid'];
 
-$callBackOrder = ModuleQueueCallBackOrder::findFirst("number='{$number}' AND count_calls<>'-1'");
+// CallerID задаёт звонящий — только через bind.
+$callBackOrder = ModuleQueueCallBackOrder::findFirst([
+    'number=:number: AND count_calls<>-1',
+    'bind' => ['number' => (string)$number],
+]);
 if(!$callBackOrder){
     $callBackOrder = new ModuleQueueCallBackOrder();
     $callBackOrder->number = $number;
@@ -36,12 +40,16 @@ if(!$callBackOrder){
 
 /** @var ModuleQueueCallBack $settings */
 $settings = ModuleQueueCallBack::findFirst();
-$count_calls = $settings->count_calls ?? 5;
+$count_calls = (int)($settings->count_calls ?? 0);
+if($count_calls <= 0){
+    $count_calls = 5;
+}
 
 $callBackOrder->date_src_call = Util::getNowDate();
 $callBackOrder->link_src_call = $agi->get_variable("CHANNEL(linkedid)", true);
 $callBackOrder->count_calls   = $count_calls;
 $callBackOrder->last_result   = '';
+$callBackOrder->source        = ModuleQueueCallBackOrder::SOURCE_IVR;
 $callBackOrder->save();
 
 $agi->set_variable('MASTER_CHANNEL(M_DIALSTATUS)', 'ANSWER');

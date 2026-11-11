@@ -56,6 +56,7 @@ var ModuleQueueCallBack = {
     // инициализируем чекбоксы и выподающие менюшки
     window[className].$checkBoxes.checkbox();
     window[className].$dropDowns.dropdown();
+    window[className].initSoundDropdowns();
     window[className].checkStatusToggle();
     window.addEventListener('ModuleStatusChanged', window[className].checkStatusToggle);
     window[className].initializeForm();
@@ -75,6 +76,27 @@ var ModuleQueueCallBack = {
    * @param selected
    * @returns {[]}
    */
+  /**
+   * Добавляет иконку к пунктам списков звуковых файлов.
+   * Текст пунктов приходит с сервера без HTML (Phalcon 5 экранирует option),
+   * иконка — статическая разметка, имена файлов в HTML не попадают.
+   */
+  initSoundDropdowns: function initSoundDropdowns() {
+    var iconHtml = '<i class="file audio outline icon"></i>';
+    $("#".concat(idForm, " .ui.dropdown.sound-select")).each(function (index, dropdown) {
+      var $dropdown = $(dropdown);
+      $dropdown.find('.menu > .item').each(function (i, item) {
+        var $item = $(item);
+        if ($item.children('i.icon').length === 0) {
+          $item.prepend(iconHtml);
+        }
+      });
+      var $text = $dropdown.children('.text');
+      if ($dropdown.find('select').val() && $text.children('i.icon').length === 0) {
+        $text.prepend(iconHtml);
+      }
+    });
+  },
   makeDropdownList: function makeDropdownList(selectType, selected) {
     var values = [{
       name: ' --- ',

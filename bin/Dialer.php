@@ -44,6 +44,15 @@ class Dialer
     private bool   $badNumber   = false;
     private array  $queue;
     private const  QUEUE_LIST_FILE = '/tmp/queue-list-file.dmp';
+    /**
+     * Минимальное время жизни заявки (сек), считая от date_src_call.
+     * delta_no_answered_calls — только окно поиска пропущенных в CDR; если использовать его
+     * и как срок жизни, при окне ~100 с заявка истекает раньше, чем завершится повторный звонок клиента
+     * или освободится агент.
+     */
+    private const  ORDER_TTL = 14400;
+    /** AST_DEVICE_NOT_INUSE в событии QueueMember. */
+    private const  MEMBER_STATUS_NOT_INUSE = '1';
 
     /**
      * Dialer constructor.
@@ -55,11 +64,12 @@ class Dialer
         /** @var ModuleQueueCallBack $settings */
         $settings = ModuleQueueCallBack::findFirst();
         if($settings){
-            $this->countCalls   = $settings->count_calls;
-            $this->callBillsec  = $settings->call_billsec;
-            $this->peerNumber   = $settings->peer_number;
-            $this->delayTime    = $settings->delay;
-            $this->deltaHistory = (int) $settings->delta_no_answered_calls;
+            // Поля nullable: null/пустые значения не должны ломать типизированные свойства.
+            $this->countCalls   = $this->intOrDefault($settings->count_calls, $this->countCalls);
+            $this->callBillsec  = $this->intOrDefault($settings->call_billsec, $this->callBillsec, true);
+            $this->peerNumber   = (string)$settings->peer_number;
+            $this->delayTime    = $this->intOrDefault($settings->delay, $this->delayTime, true);
+            $this->deltaHistory = $this->intOrDefault($settings->delta_no_answered_calls, $this->deltaHistory);
         }
 
         /** @var CallQueues $queueData */
@@ -83,6 +93,25 @@ class Dialer
             }
         }
 
+    }
+
+    /**
+     * Приводит значение настройки к int; пустое или недопустимое значение заменяется на $default.
+     * @param mixed $value
+     * @param int   $default
+     * @param bool  $allowZero
+     * @return int
+     */
+    private function intOrDefault($value, int $default, bool $allowZero = false): int
+    {
+        if($value === null || $value === '' || !is_numeric($value)){
+            return $default;
+        }
+        $value = (int)$value;
+        if($value < 0 || (!$allowZero && $value === 0)){
+            return $default;
+        }
+        return $value;
     }
 
     /**
@@ -173,30 +202,53 @@ class Dialer
             $callBackOrder->link_src_call = $data['link_src_call'];
             $callBackOrder->count_calls   = $this->countCalls;
             $callBackOrder->last_result   = '';
+            $callBackOrder->source        = ModuleQueueCallBackOrder::SOURCE_MISSED;
             $callBackOrder->save();
         }
     }
 
     /**
-     * Проверка наличия свободных агентов.
+     * Проверка наличия свободного агента в очереди.
+     * Свободный = не на паузе, не в разговоре, устройство в состоянии "Not in use".
      * @return bool
      */
     private function haveFreePeer():bool{
-        $haveFree = false;
+        if(empty($this->queueID)){
+            return false;
+        }
+        $result  = $this->am->sendRequestTimeout('QueueStatus', ['Queue' => $this->queueID]);
+        $members = $result['data']['QueueMember'] ?? null;
+        if(is_array($members)){
+            foreach ($members as $member){
+                if(($member['Queue'] ?? $this->queueID) !== $this->queueID){
+                    continue;
+                }
+                if(($member['Paused'] ?? '0') === '1' || ($member['InCall'] ?? '0') === '1'){
+                    continue;
+                }
+                if(($member['Status'] ?? '') === self::MEMBER_STATUS_NOT_INUSE){
+                    return true;
+                }
+            }
+            return false;
+        }
 
+        // Fallback (AMI не вернул QueueMember): агент очереди хотя бы online.
+        return $this->haveOnlineMember();
+    }
+
+    /**
+     * Есть ли среди участников очереди зарегистрированный PJSIP-пир.
+     * @return bool
+     */
+    private function haveOnlineMember():bool{
+        $haveFree = false;
         $peers  = $this->am->getPjSipPeers();
         $availPeers = [];
         foreach ($peers as $peer){
             if($peer['state'] === 'OK'){
                 $availPeers[] = $peer['id'];
             }
-        }
-        if(empty($this->queueID) && in_array($this->peerNumber, $availPeers, true)){
-            return true;
-        }
-
-        if(empty($this->queueID)){
-            return false;
         }
 
         /** @var CallQueueMembers $member */
@@ -272,27 +324,29 @@ class Dialer
         if($this->haveActiveCalls($order, $arrDst) || !$this->haveFreePeer() ){
             return;
         }
-        $variable = "pt1c_cid=$dst";
-        if(empty($this->queueID)){
-            $channel  = 'Local/' . $this->peerNumber . '@internal-originate-v2';
-        }else{
-            $channel  = 'Local/' . $this->peerNumber . '@internal-originate-v2-queue';
-            $variable.= ",SRC_QUEUE=$this->queueID";
-        }
+        // queueID гарантированно не пуст: иначе start() не выполняется (badNumber).
+        $variable = "pt1c_cid=$dst,SRC_QUEUE=$this->queueID";
+        $channel  = 'Local/' . $this->peerNumber . '@internal-originate-v2-queue';
         $context  = 'originate-wait';
-        $this->am->Originate($channel, $dst, $context, '1', null, null, null, null, $variable, null, true);
+        $this->am->Originate($channel, $dst, $context, 1, null, null, null, null, $variable, null, true);
     }
 
-    private function isRelevant($order):bool{
-        $d = \DateTime::createFromFormat('Y-m-d H:i:s.v', $order->date_src_call);
+    /**
+     * Не устарела ли заявка: живёт max(delta_no_answered_calls, ORDER_TTL) секунд.
+     * Завершение по числу попыток/успешному разговору — в haveAnsweredCalls().
+     * @param ModuleQueueCallBackOrder $order
+     * @return bool
+     */
+    private function isRelevant(ModuleQueueCallBackOrder $order):bool{
+        $d = \DateTime::createFromFormat('Y-m-d H:i:s.v', (string)$order->date_src_call);
+        if ($d === false) {
+            $d = \DateTime::createFromFormat('Y-m-d H:i:s', (string)$order->date_src_call);
+        }
         if ($d === false) {
             return true;
         }
-        $result = true;
-        if($this->deltaHistory < (time() - $d->getTimestamp())){
-            $result = false;
-        }
-        return $result;
+        $ttl = max($this->deltaHistory, self::ORDER_TTL);
+        return (time() - $d->getTimestamp()) <= $ttl;
     }
 
     /**
@@ -310,17 +364,21 @@ class Dialer
                 'start'     => $order->date_src_call,
                 'numbers'   => $arrDst
             ],
-            'columns' => 'billsec',
+            'columns' => 'billsec,linkedid',
         ];
 
         $calls = $this->getTempCdr($filter, false);
-        foreach ($calls as $call) {
-            if ($call['billsec'] > $this->callBillsec) {
+        // Одна попытка перезвона = один linkedid. Несколько строк CDR с одним linkedid
+        // (резервные маршруты, неудачный транк) — это одна попытка, а не несколько.
+        $attempts = [];
+        foreach ($calls as $index => $call) {
+            if ((int)($call['billsec'] ?? 0) > $this->callBillsec) {
                 $count_calls = -1;
             }
+            $linkedId = (string)($call['linkedid'] ?? '');
+            $attempts[$linkedId !== '' ? $linkedId : "row-$index"] = true;
         }
-        if (count($calls) >= $this->countCalls) {
-            unset($calls);
+        if (count($attempts) >= $this->countCalls) {
             // Слишком много попыток звонка.
             $count_calls = -1;
         }

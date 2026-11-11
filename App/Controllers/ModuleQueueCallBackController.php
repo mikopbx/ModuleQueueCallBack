@@ -56,7 +56,9 @@ class ModuleQueueCallBackController extends BaseController
         $soundsList = [];
         /** @var SoundFiles $sound */
         foreach ($sounds as $sound){
-            $soundsList[$sound->id] = $sound->getRepresent();
+            // Phalcon 5 Select экранирует текст option: передаём текст без HTML,
+            // иконку добавляет JS (module-queue-call-back-index.js, initSoundDropdowns).
+            $soundsList[$sound->id] = trim(html_entity_decode(strip_tags($sound->getRepresent()), ENT_QUOTES, 'UTF-8'));
         }
         $options['sounds']=$soundsList;
         $options['queues']=CallQueues::find(['columns' => ['id', 'name']]);
@@ -230,7 +232,10 @@ class ModuleQueueCallBackController extends BaseController
         }
         $this->db->begin();
         /** @var ModuleQueueList $rowData */
-        $rowData = $className::findFirst('id="'.$rowId.'"');
+        $rowData = $className::findFirst([
+            'id=:id:',
+            'bind' => ['id' => $rowId],
+        ]);
         if(!$rowData){
             $rowData = new $className();
         }

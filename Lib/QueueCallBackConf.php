@@ -65,27 +65,14 @@ class QueueCallBackConf extends ConfigClass
                 $playbackOk.
                 "same => n,Hangup()".PHP_EOL.PHP_EOL;
 
-        $conf.= '[internal-originate-v2]'.PHP_EOL.
-                'exten => _X!,1,Set(MASTER_CHANNEL(ORIGINATE_DST_EXTEN)=${pt1c_cid})'.PHP_EOL."\t".
-                'same => n,ExecIf($["${CUT(CHANNEL,\;,2)}" == "2"]?Set(__PT1C_SIP_HEADER=${SIPADDHEADER})) '.PHP_EOL."\t".
-                'same => n,ExecIf($["${pt1c_cid}x" != "x"]?Set(CALLERID(num)=${pt1c_cid}))'.PHP_EOL."\t".
-                'same => n,GosubIf($["${DIALPLAN_EXISTS(${CONTEXT}-custom,${EXTEN},1)}" == "1"]?${CONTEXT}-custom,${EXTEN},1)'.PHP_EOL."\t".
-                'same => n,ExecIf($["${PJSIP_ENDPOINT(${EXTEN},auth)}x" == "x"]?Goto(internal-num-undefined,${EXTEN},1))'.PHP_EOL."\t".
-                'same => n,Gosub(set-dial-contacts,${EXTEN},1)' . PHP_EOL . "\t" .
-                'same => n,ExecIf($["${FIELDQTY(DST_CONTACT,&)}" != "1"]?Set(__PT1C_SIP_HEADER=${EMPTY_VAR}))'.PHP_EOL."\t".
-                'same => n,ExecIf($["${DST_CONTACT}x" != "x"]?Dial(${DST_CONTACT},${ringlength},TtekKHhb(originate-create-chan,${EXTEN},1)U(originate-answer),s,1)))'.PHP_EOL.PHP_EOL.
-
-                '[internal-originate-v2-queue]'.PHP_EOL.
+        $conf.= '[internal-originate-v2-queue]'.PHP_EOL.
                 'exten => _X!,1,Set(MASTER_CHANNEL(ORIGINATE_DST_EXTEN)=${pt1c_cid})'.PHP_EOL."\t".
                 'same => n,Set(_NOCDR=1)'.PHP_EOL."\t".
                 'same => n,ExecIf($["${pt1c_cid}x" != "x"]?Set(CALLERID(num)=${pt1c_cid}))'.PHP_EOL."\t".
                 'same => n,GosubIf($["${DIALPLAN_EXISTS(${CONTEXT}-custom,${EXTEN},1)}" == "1"]?${CONTEXT}-custom,${EXTEN},1)'.PHP_EOL."\t".
-                'same => n,ExecIf($["${SRC_QUEUE}x" != "x"]?Queue(${SRC_QUEUE},kT,,,300,,,originate-answer))'.PHP_EOL.PHP_EOL.
-
-                '[originate-create-chan] '.PHP_EOL.
-                'exten => _.!,1,ExecIf($["${PT1C_SIP_HEADER}x" != "x"]?Set(PJSIP_HEADER(add,${CUT(PT1C_SIP_HEADER,:,1)})=${CUT(PT1C_SIP_HEADER,:,2)})) '.PHP_EOL."\t".
-                'same => n,Set(__PT1C_SIP_HEADER=${UNDEFINED}) '.PHP_EOL."\t".
-                'same => n,return'.PHP_EOL.PHP_EOL.
+                // Формат Asterisk 21+ (без слота macro):
+                // Queue(name,options,URL,announce,timeout,AGI,gosub,rule,position).
+                'same => n,ExecIf($["${SRC_QUEUE}x" != "x"]?Queue(${SRC_QUEUE},kT,,,300,,originate-answer))'.PHP_EOL.PHP_EOL.
 
                 '[originate-answer]'.PHP_EOL.
                 'exten => s,1,Set(IS_ORGNT=${EMPTY})'.PHP_EOL."\t".
@@ -180,12 +167,19 @@ class QueueCallBackConf extends ConfigClass
             }
             unset($q);
         }
-        $files->mode = 'append';
+        $files->mode    = 'append';
         $files->content = base64_encode($parser->getResult());
+        // Без changed='1' ядро (WorkerModelsEvents) не перегенерирует queues.conf.
+        $files->changed = '1';
         $files->save();
     }
 
-    private function getCustomQueueConf():CustomFiles
+    /**
+     * Запись m_CustomFiles для queues.conf; null, если её нет
+     * (Phalcon 5 возвращает null, Phalcon 4 — false).
+     * @return CustomFiles|null
+     */
+    private function getCustomQueueConf(): ?CustomFiles
     {
         $filename = $this->config->path('asterisk.astetcdir').'/queues.conf';
         $filter = [
@@ -194,8 +188,9 @@ class QueueCallBackConf extends ConfigClass
                 'filepath'  => $filename
             ]
         ];
-        /** @var CustomFiles $files */
-        return CustomFiles::findFirst($filter);
+        /** @var CustomFiles|null|false $files */
+        $files = CustomFiles::findFirst($filter);
+        return $files ?: null;
     }
 
     /**

@@ -54,7 +54,7 @@ class ModuleQueueCallBackForm extends Form
                 'name',
             ],
             'useEmpty' => true,
-            'class'    => 'ui selection dropdown provider-select',
+            'class'    => 'ui selection dropdown provider-select sound-select',
         ]);
         $this->add($sounds);
 
@@ -64,7 +64,7 @@ class ModuleQueueCallBackForm extends Form
                 'name',
             ],
             'useEmpty' => true,
-            'class'    => 'ui selection dropdown provider-select',
+            'class'    => 'ui selection dropdown provider-select sound-select',
         ]);
         $this->add($sounds);
 

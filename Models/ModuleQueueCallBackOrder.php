@@ -71,6 +71,17 @@ class ModuleQueueCallBackOrder extends ModulesModelsBase
      */
     public $count_calls;
 
+    /**
+     * Источник заявки: SOURCE_IVR — клиент заказал перезвон в очереди,
+     * SOURCE_MISSED (или NULL у старых записей) — найден пропущенный в CDR.
+     *
+     * @Column(type="string", nullable=true)
+     */
+    public $source;
+
+    public const SOURCE_IVR    = 'ivr';
+    public const SOURCE_MISSED = 'missed';
+
     public function initialize(): void
     {
         $this->setSource('m_ModuleQueueCallBackOrder');
