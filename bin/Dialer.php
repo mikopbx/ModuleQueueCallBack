@@ -26,6 +26,7 @@ use MikoPBX\Core\Asterisk\AsteriskManager;
 use MikoPBX\Core\System\BeanstalkClient;
 use MikoPBX\Core\System\Util;
 use MikoPBX\Core\Workers\WorkerCdr;
+use Modules\ModuleQueueCallBack\bin\ConnectorDB;
 use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBack;
 use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBackOrder;
 use Throwable;
@@ -122,34 +123,44 @@ class Dialer
         if($this->badNumber){
             return;
         }
-        $this->checkMissed();
-        $callbackOrders = ModuleQueueCallBackOrder::find('count_calls > 0');
+        // Транзиентная ошибка (БД, AMI, Beanstalk) не должна ронять процесс:
+        // непойманное исключение приводит к отключению модуля ядром (DisabledByException).
+        try {
+            $this->checkMissed();
+            $callbackOrders = ModuleQueueCallBackOrder::find('count_calls > 0');
 
-        /** @var ModuleQueueCallBackOrder $order */
-        foreach ($callbackOrders as $order){
-            $forUnSet = [];
-            // Проверка кэша номеров на частое выполнение.
-            foreach ($this->queue as $number => $dataJob){
-                $delta = time() - $dataJob;
-                if($delta > $this->delayTime){
-                    $forUnSet[] = $number;
+            /** @var ModuleQueueCallBackOrder $order */
+            foreach ($callbackOrders as $order){
+                $forUnSet = [];
+                // Проверка кэша номеров на частое выполнение.
+                foreach ($this->queue as $number => $dataJob){
+                    $delta = time() - $dataJob;
+                    if($delta > $this->delayTime){
+                        $forUnSet[] = $number;
+                    }
                 }
+                // Чистка старого кэш.
+                foreach ($forUnSet as $number){
+                    unset($this->queue[$number]);
+                }
+                // Анализ как давно был последний вызов на номер.
+                if(isset($this->queue[$order->number])){
+                    $delta = time() - $this->queue[$order->number];
+                }else{
+                    $delta = $this->delayTime + 1;
+                    $this->queue[$order->number] = time();
+                }
+                if($delta > $this->delayTime){
+                    try {
+                        $this->invokeOrder($order);
+                    }catch (Throwable $e){
+                        Util::sysLogMsg(__CLASS__, 'invokeOrder failed: '.$e->getMessage());
+                    }
+                }
+                sleep(2);
             }
-            // Чистка старого кэш.
-            foreach ($forUnSet as $number){
-                unset($this->queue[$number]);
-            }
-            // Анализ как давно был последний вызов на номер.
-            if(isset($this->queue[$order->number])){
-                $delta = time() - $this->queue[$order->number];
-            }else{
-                $delta = $this->delayTime + 1;
-                $this->queue[$order->number] = time();
-            }
-            if($delta > $this->delayTime){
-                $this->invokeOrder($order);
-            }
-            sleep(2);
+        }catch (Throwable $e){
+            Util::sysLogMsg(__CLASS__, 'Dialer iteration failed: '.$e->getMessage());
         }
 
         try {
@@ -191,19 +202,22 @@ class Dialer
         }
         unset($answeredCalls);
 
+        $candidates = [];
         foreach ($missedCalls as $number => $data){
-            $callBackOrder = ModuleQueueCallBackOrder::findFirst("number='$number' AND date_src_call>'$time'");
-            if($callBackOrder){
-                continue;
+            $candidates[] = [
+                'number'        => $number,
+                'date_src_call' => $data['date_src_call'],
+                'link_src_call' => $data['link_src_call'],
+                'count_calls'   => $this->countCalls,
+            ];
+        }
+        if(!empty($candidates)){
+            // Запись и дедупликация (открытая заявка / обработанный link_src_call /
+            // заявка в окне сканирования) — в ConnectorDB. $time — граница окна CDR.
+            $result = ConnectorDB::invoke('createMissedOrders', [$candidates, $time], true, 10);
+            if(empty($result['result'])){
+                Util::sysLogMsg(__CLASS__, 'createMissedOrders failed (ConnectorDB unavailable?)');
             }
-            $callBackOrder = new ModuleQueueCallBackOrder();
-            $callBackOrder->number        = $number;
-            $callBackOrder->date_src_call = $data['date_src_call'];
-            $callBackOrder->link_src_call = $data['link_src_call'];
-            $callBackOrder->count_calls   = $this->countCalls;
-            $callBackOrder->last_result   = '';
-            $callBackOrder->source        = ModuleQueueCallBackOrder::SOURCE_MISSED;
-            $callBackOrder->save();
         }
     }
 
@@ -310,15 +324,13 @@ class Dialer
         }
 
         if(!$this->isRelevant($order)){
-            $order->count_calls = -3;
-            $order->save();
+            $this->closeOrder($order, -3);
             return;
         }
 
         $count_calls = $this->haveAnsweredCalls($order, $arrDst);
         if ($count_calls < 0) {
-            $order->count_calls = -1;
-            $order->save();
+            $this->closeOrder($order, -1);
             return;
         }
         if($this->haveActiveCalls($order, $arrDst) || !$this->haveFreePeer() ){
@@ -329,6 +341,25 @@ class Dialer
         $channel  = 'Local/' . $this->peerNumber . '@internal-originate-v2-queue';
         $context  = 'originate-wait';
         $this->am->Originate($channel, $dst, $context, 1, null, null, null, null, $variable, null, true);
+    }
+
+    /**
+     * Закрытие заявки через ConnectorDB. При отказе заявка остаётся открытой —
+     * следующий проход cron повторит попытку (closeOrder идемпотентен).
+     * @param ModuleQueueCallBackOrder $order
+     * @param int                      $status -1|-3
+     */
+    private function closeOrder(ModuleQueueCallBackOrder $order, int $status):void
+    {
+        $result = ConnectorDB::invoke(
+            'closeOrder',
+            [(int)$order->id, $status, (string)$order->date_src_call],
+            true,
+            10
+        );
+        if(empty($result['result'])){
+            Util::sysLogMsg(__CLASS__, 'closeOrder failed for order '.$order->id);
+        }
     }
 
     /**
@@ -423,8 +454,13 @@ if(file_exists($pidFile)){
 $pid = getmypid();
 file_put_contents($pidFile, $pid);
 
-$dialer = new Dialer();
-$dialer->start();
+try {
+    $dialer = new Dialer();
+    $dialer->start();
+}catch (Throwable $e){
+    // Не даём исключению уйти наружу: ядро отключает модуль при DisabledByException.
+    Util::sysLogMsg('Dialer', 'Fatal: '.$e->getMessage());
+}
 
 
 

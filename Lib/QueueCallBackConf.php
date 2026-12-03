@@ -12,8 +12,10 @@ use MikoPBX\Common\Models\CustomFiles;
 use MikoPBX\Common\Models\SoundFiles;
 use MikoPBX\Core\System\PBX;
 use MikoPBX\Core\System\Util;
+use MikoPBX\Core\Workers\Cron\WorkerSafeScriptsCore;
 use MikoPBX\Modules\Config\ConfigClass;
 use MikoPBX\Modules\PbxExtensionUtils;
+use Modules\ModuleQueueCallBack\bin\ConnectorDB;
 use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBack;
 use Modules\ModuleQueueCallBack\Models\ModuleQueueList;
 
@@ -114,6 +116,21 @@ class QueueCallBackConf extends ConfigClass
         $workerPath   = "{$this->moduleDir}/bin/Dialer.php";
         $phpPath      = Util::which('php');
         $tasks[]      = "*/1 * * * * {$phpPath} -f {$workerPath} > /dev/null 2> /dev/null\n";
+    }
+
+    /**
+     * Воркеры модуля для WorkerSafeScriptsCore.
+     * ConnectorDB — единственная точка записи в module.db (Beanstalk IPC).
+     * @return array
+     */
+    public function getModuleWorkers(): array
+    {
+        return [
+            [
+                'type'   => WorkerSafeScriptsCore::CHECK_BY_BEANSTALK,
+                'worker' => ConnectorDB::class,
+            ],
+        ];
     }
 
     /**

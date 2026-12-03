@@ -19,37 +19,26 @@
  */
 
 use MikoPBX\Core\Asterisk\AGI;
-use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBackOrder;
 use MikoPBX\Core\System\Util;
-use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBack;
+use Modules\ModuleQueueCallBack\bin\ConnectorDB;
 
 require_once 'Globals.php';
 
-$agi    = new AGI();
-$number = $agi->request['agi_callerid'];
+$agi      = new AGI();
+$number   = (string)$agi->request['agi_callerid'];
+$linkedid = (string)$agi->get_variable('CHANNEL(linkedid)', true);
 
-// CallerID задаёт звонящий — только через bind.
-$callBackOrder = ModuleQueueCallBackOrder::findFirst([
-    'number=:number: AND count_calls<>-1',
-    'bind' => ['number' => (string)$number],
-]);
-if(!$callBackOrder){
-    $callBackOrder = new ModuleQueueCallBackOrder();
-    $callBackOrder->number = $number;
+// Запись — только через ConnectorDB (единый писатель module.db).
+// AGI синхронный: короткий таймаут, несколько попыток; при отказе не ронять вызов.
+$result = [];
+for ($i = 0; $i < 3; $i++) {
+    $result = ConnectorDB::invoke('registerIvrOrder', [$number, $linkedid], true, 5);
+    if (!empty($result['result'])) {
+        break;
+    }
 }
-
-/** @var ModuleQueueCallBack $settings */
-$settings = ModuleQueueCallBack::findFirst();
-$count_calls = (int)($settings->count_calls ?? 0);
-if($count_calls <= 0){
-    $count_calls = 5;
+if (empty($result['result'])) {
+    Util::sysLogMsg('CallbackRegistrar', 'Failed to register callback order for '.$number);
 }
-
-$callBackOrder->date_src_call = Util::getNowDate();
-$callBackOrder->link_src_call = $agi->get_variable("CHANNEL(linkedid)", true);
-$callBackOrder->count_calls   = $count_calls;
-$callBackOrder->last_result   = '';
-$callBackOrder->source        = ModuleQueueCallBackOrder::SOURCE_IVR;
-$callBackOrder->save();
 
 $agi->set_variable('MASTER_CHANNEL(M_DIALSTATUS)', 'ANSWER');

@@ -11,6 +11,7 @@ use MikoPBX\Common\Models\CallQueues;
 use MikoPBX\Common\Models\SoundFiles;
 use MikoPBX\Modules\PbxExtensionUtils;
 use Modules\ModuleQueueCallBack\App\Forms\ModuleQueueCallBackForm;
+use Modules\ModuleQueueCallBack\bin\ConnectorDB;
 use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBack;
 use Modules\ModuleQueueCallBack\Models\ModuleQueueList;
 
@@ -78,37 +79,19 @@ class ModuleQueueCallBackController extends BaseController
             return;
         }
         $data   = $this->request->getPost();
-        $record = ModuleQueueCallBack::findFirst();
-
-        if ($record === null) {
-            $record = new ModuleQueueCallBack();
-        }
-        $this->db->begin();
-        foreach ($record as $key => $value) {
-            switch ($key) {
-                case 'id':
-                    break;
-                default:
-                    if (array_key_exists($key, $data)) {
-                        $record->$key = $data[$key];
-                    } else {
-                        $record->$key = '';
-                    }
+        // Запись в module.db — только через ConnectorDB (единый писатель).
+        $result = ConnectorDB::invoke('saveSettings', [$data], true, 20);
+        if (!empty($result['result'])) {
+            $this->flash->success($this->translation->_('ms_SuccessfulSaved'));
+            $this->view->success = true;
+        } else {
+            $errors = $result['messages'] ?? [];
+            if (empty($errors)) {
+                $errors[] = 'ConnectorDB worker unavailable';
             }
-        }
-
-        if ($record->save() === FALSE) {
-            $errors = $record->getMessages();
             $this->flash->error(implode('<br>', $errors));
             $this->view->success = false;
-            $this->db->rollback();
-
-            return;
         }
-
-        $this->flash->success($this->translation->_('ms_SuccessfulSaved'));
-        $this->view->success = true;
-        $this->db->commit();
     }
 
     /**
@@ -177,16 +160,16 @@ class ModuleQueueCallBackController extends BaseController
      */
     public function deleteAction(): void
     {
-        $table     = $this->request->get('table');
-        $className = $this->getClassName($table);
-        if(empty($className)) {
-            $this->view->success = false;
-            return;
-        }
-        $id     = $this->request->get('id');
-        $record = $className::findFirstById($id);
-        if ($record !== null && ! $record->delete()) {
-            $this->flash->error(implode('<br>', $record->getMessages()));
+        $table = $this->request->get('table');
+        $id    = $this->request->get('id');
+        // Whitelist таблиц проверяется в ConnectorDB.
+        $result = ConnectorDB::invoke('deleteRow', [$table, $id], true, 20);
+        if (empty($result['result'])) {
+            $errors = $result['messages'] ?? [];
+            if (empty($errors)) {
+                $errors[] = 'ConnectorDB worker unavailable';
+            }
+            $this->flash->error(implode('<br>', $errors));
             $this->view->success = false;
             return;
         }
@@ -230,36 +213,28 @@ class ModuleQueueCallBackController extends BaseController
             $this->view->success = false;
             return;
         }
-        $this->db->begin();
-        /** @var ModuleQueueList $rowData */
-        $rowData = $className::findFirst([
-            'id=:id:',
-            'bind' => ['id' => $rowId],
-        ]);
-        if(!$rowData){
-            $rowData = new $className();
+        // Запись — через ConnectorDB; поддержка только ModuleQueueList.
+        if($tableName !== 'ModuleQueueList'){
+            $this->view->success = false;
+            return;
         }
-        foreach ($rowData as $key => $value) {
-            if($key === 'id'){
-                continue;
+        $result = ConnectorDB::invoke('saveQueueListRow', [$rowId, $data], true, 20);
+        if (empty($result['result'])) {
+            $errors = $result['messages'] ?? [];
+            if (empty($errors)) {
+                $errors[] = 'ConnectorDB worker unavailable';
             }
-            if (array_key_exists($key, $data)) {
-                $rowData->writeAttribute($key, $data[$key]);
-            }
-        }
-        // save action
-        if ($rowData->save() === FALSE) {
-            $errors = $rowData->getMessages();
             $this->flash->error(implode('<br>', $errors));
             $this->view->success = false;
-            $this->db->rollback();
             return;
         }
 
-        $this->view->data = ['pbx-row-id'=>$rowId, 'newId'=>$rowData->id, 'pbx-table-id' => $data['pbx-table-id']];
+        $this->view->data = [
+            'pbx-row-id'   => $rowId,
+            'newId'        => $result['data']['newId'] ?? $rowId,
+            'pbx-table-id' => $data['pbx-table-id'],
+        ];
         $this->view->success = true;
-        $this->db->commit();
-
     }
 
     /**
@@ -295,16 +270,11 @@ class ModuleQueueCallBackController extends BaseController
         $tableName     = $this->request->get('table');
         $className = $this->getClassName($tableName);
         if(empty($className)){
-            echo "table not found -- ы$tableName --";
+            echo "table not found -- $tableName --";
             return;
         }
-        $rules = $className::find();
-        foreach ($rules as $rule){
-            if (array_key_exists ( $rule->id, $priorityTable)){
-                $rule->priority = $priorityTable[$rule->id];
-                $result         .= $rule->update();
-            }
-        }
+        $rpcResult = ConnectorDB::invoke('changePriority', [$tableName, $priorityTable], true, 20);
+        $result    = !empty($rpcResult['result']);
         echo json_encode($result);
     }
 }
