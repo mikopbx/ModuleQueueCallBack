@@ -156,6 +156,7 @@ class ConnectorDB extends WorkerBase
         $res = new PBXApiResult();
         $created = 0;
         $skipped = 0;
+        $failed = 0;
         $cutoff = (string)$cutoff;
         foreach ($orders as $data) {
             $number = (string)($data['number'] ?? '');
@@ -195,11 +196,17 @@ class ConnectorDB extends WorkerBase
             if ($this->saveWithRetry($order)) {
                 $created++;
             } else {
+                $failed++;
                 $this->logger->writeError(['action' => __FUNCTION__, 'number' => $number]);
             }
         }
-        $res->success = true;
-        $res->data = ['created' => $created, 'skipped' => $skipped];
+        // Отказ сохранения хотя бы одной заявки — success=false, чтобы Dialer залогировал
+        // неполную регистрацию; следующий проход повторит кандидатов (идемпотентно).
+        $res->success = ($failed === 0);
+        $res->data = ['created' => $created, 'skipped' => $skipped, 'failed' => $failed];
+        if ($failed > 0) {
+            $res->messages[] = $failed . ' order(s) failed to save';
+        }
         return $res->getResult();
     }
 
@@ -530,8 +537,11 @@ class ConnectorDB extends WorkerBase
 
     /**
      * Payload в tmp-файл (префикс "temp-" — для автоочистки cron через 5 минут).
+     * tempnam даёт атомарное уникальное имя (md5(microtime) мог коллизировать при
+     * конкуренции web/AGI/Dialer). Симлинк в downloadCacheDir не создаём: внутренние
+     * IPC-payload не скачиваются через веб, а осиротевшие ссылки копились бы.
      * @param array $data
-     * @return string
+     * @return string путь к файлу или '' при отказе
      */
     public static function saveInTmpFile(array $data): string
     {
@@ -540,28 +550,15 @@ class ConnectorDB extends WorkerBase
         } catch (Throwable $e) {
             return '';
         }
-        $tmpDir = '/tmp';
-        $downloadCacheDir = '';
-        $di = MikoPBXVersion::getDefaultDi();
-        if ($di) {
-            $dirsConfig = $di->getShared('config');
-            $tmoDirName = $dirsConfig->path('core.tempDir') . '/ModuleQueueCallBack';
-            Util::mwMkdir($tmoDirName);
-            chown($tmoDirName, 'www');
-            if (file_exists($tmoDirName)) {
-                $tmpDir = $tmoDirName;
-            }
-            $downloadCacheDir = $dirsConfig->path('www.downloadCacheDir');
-            if (!file_exists($downloadCacheDir)) {
-                $downloadCacheDir = '';
-            }
+        $tmpDir = self::spoolDir();
+        Util::mwMkdir($tmpDir, true);
+        $filename = tempnam($tmpDir, 'temp-');
+        if ($filename === false) {
+            return '';
         }
-        $fileBaseName = md5(microtime(true));
-        $filename = $tmpDir . '/temp-' . $fileBaseName;
-        file_put_contents($filename, $res_data);
-        if (!empty($downloadCacheDir)) {
-            $linkName = $downloadCacheDir . '/' . $fileBaseName;
-            Util::createUpdateSymlink($filename, $linkName, true);
+        if (file_put_contents($filename, $res_data) === false) {
+            unlink($filename);
+            return '';
         }
         chown($filename, 'www');
         return $filename;
