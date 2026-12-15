@@ -693,10 +693,10 @@ class ConnectorDB extends WorkerBase
             $response = self::invoke($method, [], true, $timeout);
             if (!empty($response['result'])) {
                 $data = $response['data'] ?? [];
-                @file_put_contents($cacheFile, json_encode($data), LOCK_EX);
+                self::writeHookCache($cacheFile, $data);
                 return $data;
             }
-            if ($allowCache && is_file($cacheFile)) {
+            if ($allowCache && !is_link($cacheFile) && is_file($cacheFile)) {
                 $cached = json_decode((string)file_get_contents($cacheFile), true);
                 if (is_array($cached)) {
                     Util::sysLogMsg('ConnectorDB', "readForHook($method): worker did not answer in {$timeout}s, using cached copy");
@@ -707,8 +707,33 @@ class ConnectorDB extends WorkerBase
             return null;
         }
         $data = $directRead();
-        @file_put_contents($cacheFile, json_encode($data), LOCK_EX);
+        self::writeHookCache($cacheFile, $data);
         return $data;
+    }
+
+    /**
+     * Запись кэша хука. Хуки работают под root, а spool-каталог принадлежит www:
+     * прямая запись по предсказуемому пути пошла бы по подложенному симлинку.
+     * Пишем в новый файл (tempnam — O_EXCL) и атомарно переименовываем:
+     * rename() заменяет сам симлинк, а не файл, на который он указывает.
+     * @param string $cacheFile
+     * @param array  $data
+     */
+    private static function writeHookCache(string $cacheFile, array $data): void
+    {
+        $dir = dirname($cacheFile);
+        $tmp = @tempnam($dir, 'hookcache-');
+        if ($tmp === false) {
+            return;
+        }
+        if (dirname($tmp) !== $dir || @file_put_contents($tmp, json_encode($data)) === false) {
+            @unlink($tmp);
+            return;
+        }
+        @chmod($tmp, 0644);
+        if (!@rename($tmp, $cacheFile)) {
+            @unlink($tmp);
+        }
     }
 
     /**
