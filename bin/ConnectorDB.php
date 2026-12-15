@@ -33,10 +33,12 @@ use Throwable;
 require_once 'Globals.php';
 
 /**
- * Единственная точка записи в module.db (образец — ModuleAutoDialer/bin/ConnectorDB.php).
- * Dialer (cron), CallbackRegistrar (AGI) и контроллер админки пишут через invoke(),
- * воркер сериализует запись — исключает конкуренцию за SQLite между процессами
- * (PDOException "database is locked", отключавший модуль 30.11.2026).
+ * Единственный процесс, работающий с module.db (образец — ModuleAutoDialer/bin/ConnectorDB.php).
+ * Dialer (cron), CallbackRegistrar (AGI), контроллер админки и хуки QueueCallBackConf
+ * читают и пишут только через invoke(). module.db работает в journal_mode=delete:
+ * читатель в другом процессе держит SHARED-блокировку и блокирует commit писателя
+ * ("database is locked"). Чтения здесь всегда полностью материализуются (toArray),
+ * курсор не остаётся открытым.
  */
 class ConnectorDB extends WorkerBase
 {
@@ -44,8 +46,11 @@ class ConnectorDB extends WorkerBase
     private const SAVE_RETRY_PAUSE_US = 300000;
 
     private const ALLOWED_IPC_METHODS = [
+        // запись
         'createMissedOrders', 'closeOrder', 'registerIvrOrder',
         'saveSettings', 'saveQueueListRow', 'deleteRow', 'changePriority',
+        // чтение
+        'getSettings', 'getOpenOrders', 'getQueueList', 'getTableRecords',
     ];
 
     /** Таблицы, которые разрешено менять/удалять через IPC из админки. */
@@ -64,11 +69,40 @@ class ConnectorDB extends WorkerBase
     {
         $this->logger = new Logger('ConnectorDB');
         $this->logger->writeInfo('Starting...');
+        // Spool-каталог создаёт root-воркер с правами www: веб-процесс сам создать его не может.
+        Util::mwMkdir(self::spoolDir(), true);
+        $this->cleanupSpool();
         $beanstalk = new BeanstalkClient(self::class);
         $beanstalk->subscribe(self::class, [$this, 'onEvents']);
         $beanstalk->subscribe($this->makePingTubeName(self::class), [$this, 'pingCallBack']);
         while ($this->needRestart === false) {
             $beanstalk->wait();
+            if (time() - $this->lastSpoolCleanup > self::SPOOL_CLEANUP_INTERVAL) {
+                $this->cleanupSpool();
+            }
+        }
+    }
+
+    private const SPOOL_CLEANUP_INTERVAL = 600;
+    private const SPOOL_FILE_MAX_AGE     = 600;
+    private int $lastSpoolCleanup = 0;
+
+    /**
+     * Удаляет забытые temp-файлы spool-каталога: ответы, которые клиент не забрал
+     * (таймаут invoke), и запросы старше SPOOL_FILE_MAX_AGE. В них номера клиентов.
+     */
+    private function cleanupSpool(): void
+    {
+        $this->lastSpoolCleanup = time();
+        $files = glob(self::spoolDir() . '/temp-*');
+        if (!is_array($files)) {
+            return;
+        }
+        $border = time() - self::SPOOL_FILE_MAX_AGE;
+        foreach ($files as $file) {
+            if (!is_link($file) && is_file($file) && filemtime($file) < $border) {
+                @unlink($file);
+            }
         }
     }
 
@@ -132,8 +166,47 @@ class ConnectorDB extends WorkerBase
             $res_data = $res_data->getResult();
         }
         if (isset($data['need-ret'])) {
-            $tube->reply(serialize($res_data));
+            $tube->reply(self::packReply($res_data));
         }
+    }
+
+    /** Префикс ответа, переданного через файл (лимит размера задачи beanstalkd ~64 КБ). */
+    private const REPLY_FILE_PREFIX = 'qcb-file:';
+    private const REPLY_INLINE_MAX  = 60000;
+
+    /**
+     * Сериализует ответ; большой ответ кладёт в temp-файл и возвращает ссылку на него.
+     * @param mixed $data
+     * @return string
+     */
+    private static function packReply($data): string
+    {
+        $serialized = serialize($data);
+        if (strlen($serialized) <= self::REPLY_INLINE_MAX) {
+            return $serialized;
+        }
+        $path = self::writeSpoolFile($serialized);
+        return $path === '' ? serialize([]) : self::REPLY_FILE_PREFIX . $path;
+    }
+
+    /**
+     * Обратное к packReply(): читает и удаляет файл ответа при необходимости.
+     * @param string $reply
+     * @return string сериализованные данные
+     */
+    private static function unpackReply(string $reply): string
+    {
+        if (strpos($reply, self::REPLY_FILE_PREFIX) !== 0) {
+            return $reply;
+        }
+        $path = substr($reply, strlen(self::REPLY_FILE_PREFIX));
+        if (dirname($path) !== self::spoolDir() || is_link($path) || !is_file($path)
+            || strpos(basename($path), 'temp-') !== 0) {
+            return '';
+        }
+        $content = (string)file_get_contents($path);
+        unlink($path);
+        return $content;
     }
 
     /**
@@ -305,6 +378,11 @@ class ConnectorDB extends WorkerBase
         $record = ModuleQueueCallBack::findFirst();
         if (!$record) {
             $record = new ModuleQueueCallBack();
+        } elseif ((string)($data['id'] ?? '') !== (string)$record->id) {
+            // Форма открыта, когда настройки не прочитались (пустой hidden id):
+            // сохранение затёрло бы очередь и звуки пустыми значениями.
+            $res->messages[] = 'Settings were not loaded, reload the page';
+            return $res->getResult();
         }
         foreach ($record as $key => $value) {
             if ($key === 'id') {
@@ -401,6 +479,71 @@ class ConnectorDB extends WorkerBase
         return $res->getResult();
     }
 
+    // **************************************************************
+    // ЧТЕНИЕ (результат всегда массивом — курсор закрыт до возврата)
+
+    /**
+     * Настройки модуля. data = [] если записи нет.
+     * @return array
+     */
+    public function getSettings(): array
+    {
+        $res = new PBXApiResult();
+        $record = ModuleQueueCallBack::findFirst();
+        $res->data = $record ? $record->toArray() : [];
+        $res->success = true;
+        return $res->getResult();
+    }
+
+    /**
+     * Открытые заявки (count_calls > 0).
+     * @return array
+     */
+    public function getOpenOrders(): array
+    {
+        $res = new PBXApiResult();
+        $res->data = ModuleQueueCallBackOrder::find([
+            'count_calls > 0',
+            'order' => 'id',
+        ])->toArray();
+        $res->success = true;
+        return $res->getResult();
+    }
+
+    /**
+     * Список очередей с callback-меню.
+     * @return array
+     */
+    public function getQueueList(): array
+    {
+        $res = new PBXApiResult();
+        $res->data = ModuleQueueList::find(['order' => 'priority'])->toArray();
+        $res->success = true;
+        return $res->getResult();
+    }
+
+    /**
+     * Записи таблицы для админки (только whitelist).
+     * @param string $table
+     * @return array
+     */
+    public function getTableRecords($table): array
+    {
+        $res = new PBXApiResult();
+        if (!isset(self::ALLOWED_TABLES[$table])) {
+            $res->messages[] = 'table not allowed';
+            return $res->getResult();
+        }
+        $className = self::ALLOWED_TABLES[$table];
+        $filter = [];
+        if (property_exists($className, 'priority')) {
+            $filter['order'] = 'priority';
+        }
+        $res->data = $className::find($filter)->toArray();
+        $res->success = true;
+        return $res->getResult();
+    }
+
     /**
      * save() с ретраями: транзиентная блокировка SQLite не должна ронять процесс.
      * @param \Phalcon\Mvc\Model $model
@@ -484,14 +627,24 @@ class ConnectorDB extends WorkerBase
             if ($retVal) {
                 $req['need-ret'] = true;
                 $pathToData = self::saveInTmpFile($req);
+                if ($pathToData === '') {
+                    return [];
+                }
                 $result = $client->request($pathToData, $timeout);
                 if (!is_string($result) || $result === '') {
                     return [];
                 }
-                $object = unserialize($result, ['allowed_classes' => [PBXApiResult::class]]);
+                $result = self::unpackReply($result);
+                if ($result === '') {
+                    return [];
+                }
+                $object = unserialize($result, ['allowed_classes' => false]);
                 return is_array($object) ? $object : [];
             }
             $pathToData = self::saveInTmpFile($req);
+            if ($pathToData === '') {
+                return false;
+            }
             $client->publish($pathToData);
             return true;
         } catch (Throwable $e) {
@@ -501,7 +654,67 @@ class ConnectorDB extends WorkerBase
     }
 
     /**
-     * Каталог spool-файлов IPC (core.tempDir/ModuleQueueCallBack, fallback /tmp).
+     * Запущен ли воркер. Нужен хукам ядра (генерация диалплана на загрузке,
+     * включение модуля), которые вызываются, когда воркер ещё не стартовал.
+     * @return bool
+     */
+    public static function isWorkerRunning(): bool
+    {
+        // Завершающийся воркер переименован в SHUTDOWN_<class> — его не считаем.
+        $processesClass = '\MikoPBX\Core\System\Processes';
+        if (class_exists($processesClass) && method_exists($processesClass, 'getPidOfProcess')) {
+            $pid = $processesClass::getPidOfProcess(self::class, 'SHUTDOWN_');
+        } else {
+            $pid = Util::getPidOfProcess(self::class, 'SHUTDOWN_');
+        }
+        return trim((string)$pid) !== '';
+    }
+
+    /**
+     * Чтение для хуков ядра (QueueCallBackConf). Правила, чтобы module.db открывал
+     * только воркер:
+     * - воркер запущен и ответил — данные из воркера, копия кладётся в кэш;
+     * - воркер запущен, но не ответил (занят) — при $allowCache последняя копия из кэша
+     *   (с записью в syslog), иначе null; БД в обоих случаях не трогаем;
+     * - воркер не запущен (загрузка АТС, включение модуля) — $directRead().
+     * Кэш допустим там, где устаревшие данные безвредны и исправятся сами (звуки
+     * в диалплане). Для списка очередей кэш не годится: queues.conf применяется
+     * один раз (changed='1') и молча остался бы без только что добавленной очереди.
+     * @param string   $method      getSettings|getQueueList
+     * @param callable $directRead  короткое полностью материализованное чтение
+     * @param bool     $allowCache  можно ли вернуть кэш, если воркер не ответил
+     * @param int      $timeout     ожидание ответа воркера, с
+     * @return array|null null — данных нет
+     */
+    public static function readForHook(string $method, callable $directRead, bool $allowCache = true, int $timeout = 3): ?array
+    {
+        $cacheFile = self::spoolDir() . '/hook-cache-' . $method . '.json';
+        if (self::isWorkerRunning()) {
+            $response = self::invoke($method, [], true, $timeout);
+            if (!empty($response['result'])) {
+                $data = $response['data'] ?? [];
+                @file_put_contents($cacheFile, json_encode($data), LOCK_EX);
+                return $data;
+            }
+            if ($allowCache && is_file($cacheFile)) {
+                $cached = json_decode((string)file_get_contents($cacheFile), true);
+                if (is_array($cached)) {
+                    Util::sysLogMsg('ConnectorDB', "readForHook($method): worker did not answer in {$timeout}s, using cached copy");
+                    return $cached;
+                }
+            }
+            Util::sysLogMsg('ConnectorDB', "readForHook($method): worker did not answer in {$timeout}s, no data", LOG_ERR);
+            return null;
+        }
+        $data = $directRead();
+        @file_put_contents($cacheFile, json_encode($data), LOCK_EX);
+        return $data;
+    }
+
+    /**
+     * Каталог spool-файлов IPC: core.tempDir/ModuleQueueCallBack.
+     * Fallback — тоже собственный подкаталог, никогда не сам /tmp: mwMkdir(..., true)
+     * рекурсивно меняет права и владельца каталога, даже если он уже существует.
      * @return string
      */
     private static function spoolDir(): string
@@ -510,10 +723,10 @@ class ConnectorDB extends WorkerBase
         if ($di) {
             $tempDir = $di->getShared('config')->path('core.tempDir');
             if (!empty($tempDir)) {
-                return $tempDir . '/ModuleQueueCallBack';
+                return rtrim($tempDir, '/') . '/ModuleQueueCallBack';
             }
         }
-        return '/tmp';
+        return '/tmp/ModuleQueueCallBack';
     }
 
     /**
@@ -531,8 +744,7 @@ class ConnectorDB extends WorkerBase
         if (strpos(basename($path), 'temp-') !== 0) {
             return false;
         }
-        $dir = dirname($path);
-        return $dir === self::spoolDir() || $dir === '/tmp';
+        return dirname($path) === self::spoolDir();
     }
 
     /**
@@ -550,16 +762,36 @@ class ConnectorDB extends WorkerBase
         } catch (Throwable $e) {
             return '';
         }
+        return self::writeSpoolFile($res_data);
+    }
+
+    /**
+     * Атомарно создаёт temp-файл в spool-каталоге и пишет в него содержимое.
+     * @param string $content
+     * @return string путь или '' при отказе
+     */
+    private static function writeSpoolFile(string $content): string
+    {
         $tmpDir = self::spoolDir();
-        Util::mwMkdir($tmpDir, true);
-        $filename = tempnam($tmpDir, 'temp-');
+        if (!is_dir($tmpDir)) {
+            // Создаётся только под root (mwMkdir); воркер создаёт каталог при старте.
+            Util::mwMkdir($tmpDir, true);
+        }
+        // tempnam при недоступном каталоге молча берёт системный temp — такой файл
+        // воркер не примет (isAllowedPayloadPath). Отказываем сразу, без ожидания таймаута.
+        $filename = @tempnam($tmpDir, 'temp-');
         if ($filename === false) {
             return '';
         }
-        if (file_put_contents($filename, $res_data) === false) {
+        if (dirname($filename) !== $tmpDir) {
+            @unlink($filename);
+            return '';
+        }
+        if (file_put_contents($filename, $content) === false) {
             unlink($filename);
             return '';
         }
+        // Читатели — веб (www) и root-процессы.
         chown($filename, 'www');
         return $filename;
     }

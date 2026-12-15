@@ -12,13 +12,17 @@ use MikoPBX\Common\Models\SoundFiles;
 use MikoPBX\Modules\PbxExtensionUtils;
 use Modules\ModuleQueueCallBack\App\Forms\ModuleQueueCallBackForm;
 use Modules\ModuleQueueCallBack\bin\ConnectorDB;
-use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBack;
-use Modules\ModuleQueueCallBack\Models\ModuleQueueList;
 
 class ModuleQueueCallBackController extends BaseController
 {
     private $moduleUniqueID = 'ModuleQueueCallBack';
     private $moduleDir;
+
+    /** Поля настроек для формы (как в модели ModuleQueueCallBack). */
+    private const SETTINGS_FIELDS = [
+        'id', 'peer_number', 'count_calls', 'call_billsec',
+        'delta_no_answered_calls', 'alert_for_user', 'annonce_order_ok', 'delay',
+    ];
 
     /**
      * Basic initial class
@@ -47,9 +51,15 @@ class ModuleQueueCallBackController extends BaseController
         $headerCollectionCSS->addCss("css/cache/{$this->moduleUniqueID}/module-queue-call-back.css", true);
         $headerCollectionCSS->addCss('css/vendor/datatable/dataTables.semanticui.min.css', true);
 
-        $settings = ModuleQueueCallBack::findFirst();
-        if ($settings === null) {
-            $settings = new ModuleQueueCallBack();
+        // module.db читает только ConnectorDB. Форме нужен объект со свойствами,
+        // модель для этого не требуется.
+        $settings = (object)array_fill_keys(self::SETTINGS_FIELDS, null);
+        $response = ConnectorDB::invoke('getSettings', [], true, 20);
+        if (empty($response['result'])) {
+            $this->flash->error('ConnectorDB worker unavailable');
+        }
+        foreach (($response['data'] ?? []) as $key => $value) {
+            $settings->$key = $value;
         }
 
         $options = [];
@@ -121,11 +131,15 @@ class ModuleQueueCallBackController extends BaseController
         }
         $className = $this->getClassName($table);
         if(!empty($className)){
-            $filter = [];
-            if(isset($descriptions[$table]['cols']['priority'])){
-                $filter = ['order' => 'priority'];
+            // Чтение через ConnectorDB (сортировка по priority — там же).
+            $response   = ConnectorDB::invoke('getTableRecords', [$table], true, 20);
+            if (empty($response['result'])) {
+                // Не показываем пустую таблицу: админ решит, что список потерян, и добавит дубли.
+                $this->flash->error('ConnectorDB worker unavailable');
+                $this->view->success = false;
+                return;
             }
-            $allRecords = $className::find($filter)->toArray();
+            $allRecords = $response['data'] ?? [];
             $records    = [];
             $emptyRow   = [
                 'rowIcon'  =>  $descriptions[$table]['cols']['rowIcon']['icon']??'',

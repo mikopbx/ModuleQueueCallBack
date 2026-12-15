@@ -27,8 +27,7 @@ use MikoPBX\Core\System\BeanstalkClient;
 use MikoPBX\Core\System\Util;
 use MikoPBX\Core\Workers\WorkerCdr;
 use Modules\ModuleQueueCallBack\bin\ConnectorDB;
-use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBack;
-use Modules\ModuleQueueCallBack\Models\ModuleQueueCallBackOrder;
+use Modules\ModuleQueueCallBack\Lib\Logger;
 use Throwable;
 
 require_once 'Globals.php';
@@ -62,19 +61,35 @@ class Dialer
     {
         $this->am         = Util::getAstManager('off');
 
-        /** @var ModuleQueueCallBack $settings */
-        $settings = ModuleQueueCallBack::findFirst();
-        if($settings){
+        // module.db читает только ConnectorDB. Воркер недоступен — проход пропускаем
+        // (записать результат всё равно нельзя).
+        $response = ConnectorDB::invoke('getSettings', [], true, 10);
+        if(empty($response['result'])){
+            Util::sysLogMsg(__CLASS__, 'ConnectorDB unavailable, skip iteration');
+            $this->badNumber = true;
+            $this->queue = [];
+            return;
+        }
+        $settings = $response['data'] ?? [];
+        if(!empty($settings)){
             // Поля nullable: null/пустые значения не должны ломать типизированные свойства.
-            $this->countCalls   = $this->intOrDefault($settings->count_calls, $this->countCalls);
-            $this->callBillsec  = $this->intOrDefault($settings->call_billsec, $this->callBillsec, true);
-            $this->peerNumber   = (string)$settings->peer_number;
-            $this->delayTime    = $this->intOrDefault($settings->delay, $this->delayTime, true);
-            $this->deltaHistory = $this->intOrDefault($settings->delta_no_answered_calls, $this->deltaHistory);
+            $this->countCalls   = $this->intOrDefault($settings['count_calls'] ?? null, $this->countCalls);
+            $this->callBillsec  = $this->intOrDefault($settings['call_billsec'] ?? null, $this->callBillsec, true);
+            $this->peerNumber   = (string)($settings['peer_number'] ?? '');
+            $this->delayTime    = $this->intOrDefault($settings['delay'] ?? null, $this->delayTime, true);
+            $this->deltaHistory = $this->intOrDefault($settings['delta_no_answered_calls'] ?? null, $this->deltaHistory);
         }
 
-        /** @var CallQueues $queueData */
-        $queueData   = CallQueues::findFirst($this->peerNumber);
+        // Пустой peer_number: findFirst('') вернул бы первую очередь АТС,
+        // и перезвон пошёл бы через очередь, которую никто не выбирал.
+        $queueData = null;
+        if($this->peerNumber !== ''){
+            /** @var CallQueues $queueData */
+            $queueData = CallQueues::findFirst([
+                'id=:id:',
+                'bind' => ['id' => $this->peerNumber],
+            ]);
+        }
         if($queueData){
             $this->queueID = (string)$queueData->uniqid;
             unset($queueData);
@@ -127,10 +142,17 @@ class Dialer
         // непойманное исключение приводит к отключению модуля ядром (DisabledByException).
         try {
             $this->checkMissed();
-            $callbackOrders = ModuleQueueCallBackOrder::find('count_calls > 0');
+            // Заявки приходят массивом: курсор БД не держится во время цикла
+            // (раньше открытый resultset блокировал запись closeOrder в ConnectorDB).
+            $response = ConnectorDB::invoke('getOpenOrders', [], true, 10);
+            if(empty($response['result'])){
+                Util::sysLogMsg(__CLASS__, 'getOpenOrders failed (ConnectorDB unavailable?)');
+                return;
+            }
+            $callbackOrders = $response['data'] ?? [];
 
-            /** @var ModuleQueueCallBackOrder $order */
-            foreach ($callbackOrders as $order){
+            foreach ($callbackOrders as $orderRow){
+                $order = (object)$orderRow;
                 $forUnSet = [];
                 // Проверка кэша номеров на частое выполнение.
                 foreach ($this->queue as $number => $dataJob){
@@ -309,19 +331,38 @@ class Dialer
     }
 
     /**
-     * Выполнение задания на обзвон.
-     * @param ModuleQueueCallBackOrder $order
+     * Варианты записи номера, встречающиеся в CDR: провайдер может передавать
+     * входящий CallerID с «+» (04.12.2026: src_num=+375…), а набор идёт без него.
+     * Точное сравнение строк без этих вариантов не видело активный разговор клиента.
+     * @param string $number
+     * @return array
      */
-    private function invokeOrder(ModuleQueueCallBackOrder $order):void
+    public static function numberVariants(string $number):array
     {
-        $dst    = preg_replace("/^\D/", '', $order->number);
-        $arrDst = [];
-        if(mb_strlen($dst) === 11){
-            $arrDst[] = '7'.substr($dst, 1);
-            $arrDst[] = '8'.substr($dst, 1);
-        }else{
-            $arrDst[] = $dst;
+        $digits = preg_replace('/\D/', '', $number);
+        if($digits === ''){
+            return [$number];
         }
+        $variants = [$digits, '+'.$digits];
+        if(strlen($digits) === 11 && ($digits[0] === '7' || $digits[0] === '8')){
+            $tail = substr($digits, 1);
+            $variants[] = '7'.$tail;
+            $variants[] = '8'.$tail;
+            $variants[] = '+7'.$tail;
+        }
+        return array_values(array_unique($variants));
+    }
+
+    /**
+     * Выполнение задания на обзвон.
+     * @param object $order строка m_ModuleQueueCallBackOrder (id, number, date_src_call, link_src_call, count_calls)
+     */
+    private function invokeOrder(object $order):void
+    {
+        // Номер для набора — как раньше (без ведущего «+»).
+        $dst    = preg_replace("/^\D/", '', (string)$order->number);
+        // Номера для поиска в CDR — все варианты записи.
+        $arrDst = self::numberVariants((string)$order->number);
 
         if(!$this->isRelevant($order)){
             $this->closeOrder($order, -3);
@@ -346,10 +387,10 @@ class Dialer
     /**
      * Закрытие заявки через ConnectorDB. При отказе заявка остаётся открытой —
      * следующий проход cron повторит попытку (closeOrder идемпотентен).
-     * @param ModuleQueueCallBackOrder $order
-     * @param int                      $status -1|-3
+     * @param object $order
+     * @param int    $status -1|-3
      */
-    private function closeOrder(ModuleQueueCallBackOrder $order, int $status):void
+    private function closeOrder(object $order, int $status):void
     {
         $result = ConnectorDB::invoke(
             'closeOrder',
@@ -365,10 +406,10 @@ class Dialer
     /**
      * Не устарела ли заявка: живёт max(delta_no_answered_calls, ORDER_TTL) секунд.
      * Завершение по числу попыток/успешному разговору — в haveAnsweredCalls().
-     * @param ModuleQueueCallBackOrder $order
+     * @param object $order
      * @return bool
      */
-    private function isRelevant(ModuleQueueCallBackOrder $order):bool{
+    private function isRelevant(object $order):bool{
         $d = \DateTime::createFromFormat('Y-m-d H:i:s.v', (string)$order->date_src_call);
         if ($d === false) {
             $d = \DateTime::createFromFormat('Y-m-d H:i:s', (string)$order->date_src_call);
@@ -381,28 +422,30 @@ class Dialer
     }
 
     /**
-     * Проверка наличия отвеченных.
-     * @param $order
-     * @param $arrDst
+     * Проверка, решена ли заявка. Возвращает -1, если:
+     * - исходящий звонок клиенту длился дольше call_billsec;
+     * - клиент сам дозвонился после пропущенного и разговор длился дольше call_billsec
+     *   (04.12.2026: клиент перезвонил и проговорил 1:05, а модуль продолжал перезванивать);
+     * - исчерпаны попытки.
+     * @param object $order
+     * @param array  $arrDst варианты номера клиента
      * @return int
      */
-    private function haveAnsweredCalls($order, $arrDst):int
+    private function haveAnsweredCalls(object $order, array $arrDst):int
     {
         $count_calls = (int)$order->count_calls;
-        $filter = [
+        $outgoing = $this->getTempCdr([
             "start>:start: AND dst_num IN ({numbers:array})",
             'bind' => [
                 'start'     => $order->date_src_call,
                 'numbers'   => $arrDst
             ],
             'columns' => 'billsec,linkedid',
-        ];
-
-        $calls = $this->getTempCdr($filter, false);
+        ], false);
         // Одна попытка перезвона = один linkedid. Несколько строк CDR с одним linkedid
         // (резервные маршруты, неудачный транк) — это одна попытка, а не несколько.
         $attempts = [];
-        foreach ($calls as $index => $call) {
+        foreach ($outgoing as $index => $call) {
             if ((int)($call['billsec'] ?? 0) > $this->callBillsec) {
                 $count_calls = -1;
             }
@@ -413,16 +456,54 @@ class Dialer
             // Слишком много попыток звонка.
             $count_calls = -1;
         }
+        if ($count_calls < 0) {
+            return $count_calls;
+        }
+
+        // Входящий от клиента после пропущенного, на который ответил сотрудник:
+        // строки приложений (IVR, очередь, голосовая почта, воспроизведение) помечены
+        // is_app=1 — их ответ разговором с клиентом не считается.
+        $inbound = $this->getTempCdr([
+            "start>:start: AND src_num IN ({numbers:array}) AND disposition=:disposition:"
+            ." AND (is_app IS NULL OR is_app<>1) AND dst_chan<>''",
+            'bind' => [
+                'start'       => $order->date_src_call,
+                'numbers'     => $arrDst,
+                'disposition' => 'ANSWERED',
+            ],
+            'columns' => 'billsec,linkedid,src_chan',
+        ], false);
+        $sourceLinkedId = (string)($order->link_src_call ?? '');
+        foreach ($inbound as $call) {
+            $linkedId = (string)($call['linkedid'] ?? '');
+            // Не считаем: собственные перезвоны модуля (их linkedid уже в исходящих,
+            // плечи originate идут через internal-originate*) и исходный пропущенный звонок.
+            if (isset($attempts[$linkedId]) || ($linkedId !== '' && $linkedId === $sourceLinkedId)) {
+                continue;
+            }
+            if (strpos((string)($call['src_chan'] ?? ''), 'internal-originate') !== false) {
+                continue;
+            }
+            if ((int)($call['billsec'] ?? 0) > $this->callBillsec) {
+                (new Logger('Dialer'))->writeInfo([
+                    'action'   => 'resolvedByInboundCall',
+                    'order'    => $order->id,
+                    'linkedid' => $linkedId,
+                    'billsec'  => (int)$call['billsec'],
+                ]);
+                return -1;
+            }
+        }
         return $count_calls;
     }
 
     /**
-     * Проверка наличия активных звонков.
-     * @param $order
-     * @param $arrDst
+     * Проверка наличия активных звонков (входящих от клиента или исходящих на него).
+     * @param object $order
+     * @param array  $arrDst варианты номера клиента
      * @return bool
      */
-    private function haveActiveCalls($order, $arrDst):bool
+    private function haveActiveCalls(object $order, array $arrDst):bool
     {
         $result = false;
         $filter = [

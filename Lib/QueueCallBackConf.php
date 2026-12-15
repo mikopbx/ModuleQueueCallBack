@@ -37,12 +37,40 @@ class QueueCallBackConf extends ConfigClass
         }
     }
 
-    private function getPlabackString($setting, $name):string
+    /**
+     * Настройки модуля. Чтение module.db — через ConnectorDB; прямое короткое чтение
+     * только если воркер не запущен (диалплан на загрузке, включение модуля).
+     * @return array
+     */
+    private function readSettings(): array
+    {
+        $data = ConnectorDB::readForHook('getSettings', function () {
+            $setting = ModuleQueueCallBack::findFirst();
+            return $setting ? $setting->toArray() : [];
+        });
+        return $data ?? [];
+    }
+
+    /**
+     * id очередей с callback-меню (m_CallQueues.id). Источник — как в readSettings().
+     * @return array|null null — список недоступен (воркер занят, кэша нет)
+     */
+    private function readQueueIds(): ?array
+    {
+        // Без кэша и с увеличенным ожиданием: устаревший список очередей молча
+        // оставил бы queues.conf без callback-меню для только что добавленной очереди.
+        $rows = ConnectorDB::readForHook('getQueueList', function () {
+            return ModuleQueueList::find()->toArray();
+        }, false, 15);
+        return $rows === null ? null : array_column($rows, 'idQueue');
+    }
+
+    private function getPlabackString(array $setting, $name):string
     {
         $playbackConf = '';
         $filename = '';
-        if($setting){
-            $filename = $this->getSoundFileByID($setting->$name);
+        if(!empty($setting[$name])){
+            $filename = $this->getSoundFileByID($setting[$name]);
         }
         if(file_exists($filename.'.wav')){
             $playbackConf = "same => n,Playback($filename)".PHP_EOL."\t";
@@ -57,8 +85,7 @@ class QueueCallBackConf extends ConfigClass
      */
     public function extensionGenContexts():string
     {
-        /** @var ModuleQueueCallBack $setting */
-        $setting      = ModuleQueueCallBack::findFirst();
+        $setting      = $this->readSettings();
         $playbackConf = $this->getPlabackString($setting, "alert_for_user");
         $playbackOk   = $this->getPlabackString($setting, "annonce_order_ok");
 
@@ -165,14 +192,17 @@ class QueueCallBackConf extends ConfigClass
         if(!$files){
             return;
         }
+        $queueIds = $this->readQueueIds();
+        if($queueIds === null){
+            // Список очередей недоступен — queues.conf не трогаем, чтобы не потерять секции.
+            return;
+        }
         $data = base64_decode($files->content);
         $parser = new ParserIni('; ModuleQueueCallBack');
         $parser->parse($data);
-        /** @var ModuleQueueList $queueData */
-        $qList = ModuleQueueList::find();
-        foreach ($qList as $queueData){
+        foreach ($queueIds as $idQueue){
             /** @var CallQueues $q */
-            $q = CallQueues::findFirst($queueData->idQueue);
+            $q = CallQueues::findFirst($idQueue);
             if(!$q){
                 continue;
             }
@@ -218,7 +248,11 @@ class QueueCallBackConf extends ConfigClass
     public function getSoundFileByID($sound_file_id):string{
         $filename = '';
         /** @var SoundFiles $fileData */
-        $fileData = SoundFiles::findFirst("id='$sound_file_id'");
+        // Значение приходит из настроек (POST админки) — только через bind.
+        $fileData = SoundFiles::findFirst([
+            'id=:id:',
+            'bind' => ['id' => (int)$sound_file_id],
+        ]);
         if($fileData){
             $filename = Util::trimExtensionForFile($fileData->path);
         }
