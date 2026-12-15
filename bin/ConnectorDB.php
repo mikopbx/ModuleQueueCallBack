@@ -94,11 +94,21 @@ class ConnectorDB extends WorkerBase
     private function cleanupSpool(): void
     {
         $this->lastSpoolCleanup = time();
+        $border = time() - self::SPOOL_FILE_MAX_AGE;
+        // Кэш хуков раньше лежал в spool (hook-cache-*.json) — теперь в отдельном
+        // каталоге root. Старые копии удаляем, недописанные временные — тоже.
+        $legacy = glob(self::spoolDir() . '/hook-cache-*.json') ?: [];
+        $hookDir = self::hookCacheDir();
+        $stale = $hookDir === '' ? [] : (glob($hookDir . '/hookcache-*') ?: []);
+        foreach (array_merge($legacy, $stale) as $file) {
+            if (is_link($file) || is_file($file)) {
+                @unlink($file);
+            }
+        }
         $files = glob(self::spoolDir() . '/temp-*');
         if (!is_array($files)) {
             return;
         }
-        $border = time() - self::SPOOL_FILE_MAX_AGE;
         foreach ($files as $file) {
             if (!is_link($file) && is_file($file) && filemtime($file) < $border) {
                 @unlink($file);
@@ -688,49 +698,102 @@ class ConnectorDB extends WorkerBase
      */
     public static function readForHook(string $method, callable $directRead, bool $allowCache = true, int $timeout = 3): ?array
     {
-        $cacheFile = self::spoolDir() . '/hook-cache-' . $method . '.json';
+        $cacheFile = self::hookCacheFile($method);
         if (self::isWorkerRunning()) {
             $response = self::invoke($method, [], true, $timeout);
             if (!empty($response['result'])) {
-                $data = $response['data'] ?? [];
+                $data = is_array($response['data'] ?? null) ? $response['data'] : [];
                 self::writeHookCache($cacheFile, $data);
                 return $data;
             }
-            if ($allowCache && !is_link($cacheFile) && is_file($cacheFile)) {
-                $cached = json_decode((string)file_get_contents($cacheFile), true);
-                if (is_array($cached)) {
-                    Util::sysLogMsg('ConnectorDB', "readForHook($method): worker did not answer in {$timeout}s, using cached copy");
-                    return $cached;
-                }
+            $cached = $allowCache ? self::readHookCache($cacheFile) : null;
+            if ($cached !== null) {
+                Util::sysLogMsg('ConnectorDB', "readForHook($method): worker did not answer in {$timeout}s, using cached copy");
+                return $cached;
             }
             Util::sysLogMsg('ConnectorDB', "readForHook($method): worker did not answer in {$timeout}s, no data", LOG_ERR);
             return null;
         }
         $data = $directRead();
+        $data = is_array($data) ? $data : [];
         self::writeHookCache($cacheFile, $data);
         return $data;
     }
 
     /**
-     * Запись кэша хука. Хуки работают под root, а spool-каталог принадлежит www:
-     * прямая запись по предсказуемому пути пошла бы по подложенному симлинку.
-     * Пишем в новый файл (tempnam — O_EXCL) и атомарно переименовываем:
-     * rename() заменяет сам симлинк, а не файл, на который он указывает.
+     * Кэш хуков лежит НЕ в spool и не в core.tempDir (оба принадлежат www), а в
+     * каталоге root 0700 внутри /var/run (root 755, как PID-файл Dialer).
+     * Хуки работают под root: любая работа root по путям, где www может менять
+     * записи каталога (в том числе родительского), гоняется с подменой файла
+     * или самого каталога (симлинк, свой JSON). Здесь подменить нечего.
+     * Если каталог не подтверждается как root 0700 (процесс не root) — кэш
+     * не используется: ''. /var/run — tmpfs, кэш пропадает при перезагрузке.
+     * @return string
+     */
+    private static function hookCacheDir(): string
+    {
+        $dir = '/var/run/ModuleQueueCallBack-hooks';
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            return '';
+        }
+        if (!file_exists($dir) && !is_link($dir)) {
+            @mkdir($dir, 0700);
+        }
+        clearstatcache(true, $dir);
+        if (is_link($dir) || !is_dir($dir) || fileowner($dir) !== 0
+            || (fileperms($dir) & 0077) !== 0) {
+            return '';
+        }
+        return $dir;
+    }
+
+    /**
+     * @param string $method
+     * @return string путь к файлу кэша или '' — кэш недоступен
+     */
+    private static function hookCacheFile(string $method): string
+    {
+        $dir = self::hookCacheDir();
+        return $dir === '' ? '' : $dir . '/' . $method . '.json';
+    }
+
+    /**
+     * @param string $cacheFile
+     * @return array|null
+     */
+    private static function readHookCache(string $cacheFile): ?array
+    {
+        if ($cacheFile === '' || !is_file($cacheFile)) {
+            return null;
+        }
+        $cached = json_decode((string)file_get_contents($cacheFile), true);
+        return is_array($cached) ? $cached : null;
+    }
+
+    /**
+     * Атомарная запись кэша в каталог root 0700: временный файл + rename(),
+     * чтобы прерванная запись не оставила обрезанный кэш.
      * @param string $cacheFile
      * @param array  $data
      */
     private static function writeHookCache(string $cacheFile, array $data): void
     {
+        if ($cacheFile === '') {
+            return;
+        }
+        $json = json_encode($data);
+        if ($json === false) {
+            return;
+        }
         $dir = dirname($cacheFile);
         $tmp = @tempnam($dir, 'hookcache-');
         if ($tmp === false) {
             return;
         }
-        if (dirname($tmp) !== $dir || @file_put_contents($tmp, json_encode($data)) === false) {
+        if (dirname($tmp) !== $dir || @file_put_contents($tmp, $json) === false) {
             @unlink($tmp);
             return;
         }
-        @chmod($tmp, 0644);
         if (!@rename($tmp, $cacheFile)) {
             @unlink($tmp);
         }
